@@ -1,0 +1,119 @@
+name: Build TOFU APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android NDK and build hev-socks5-tunnel
+        run: |
+          NDK_DIR=$(ls -d "$ANDROID_SDK_ROOT/ndk/"* 2>/dev/null | sort -V | tail -n1 || true)
+          if [ -z "$NDK_DIR" ]; then
+            yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
+            NDK_DIR="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          fi
+          if [ -d "V2rayNG/app/src/main/jni/hev-socks5-tunnel" ]; then
+            "$NDK_DIR/ndk-build" -C V2rayNG/app/src/main/jni/hev-socks5-tunnel -j"$(nproc)"
+            mkdir -p V2rayNG/app/src/main/jniLibs
+            cp -r V2rayNG/app/src/main/jni/hev-socks5-tunnel/libs/* V2rayNG/app/src/main/jniLibs/
+          fi
+
+      - name: Download matching libv2ray.aar for 2.3.15
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p V2rayNG/app/libs
+          XRAY_TAG=$(gh release view 2.3.15 --repo 2dust/v2rayNG --json body -q '.body' | grep -oE 'AndroidLibXrayLite[^0-9]*([0-9]+\.[0-9]+\.[0-9]+)' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)
+          echo "Detected AndroidLibXrayLite tag: ${XRAY_TAG:-latest}"
+          if [ -n "$XRAY_TAG" ]; then
+            gh release download "$XRAY_TAG" --repo 2dust/AndroidLibXrayLite --pattern '*.aar' --dir V2rayNG/app/libs --clobber || \
+            gh release download --repo 2dust/AndroidLibXrayLite --pattern '*.aar' --dir V2rayNG/app/libs --clobber
+          else
+            gh release download --repo 2dust/AndroidLibXrayLite --pattern '*.aar' --dir V2rayNG/app/libs --clobber
+          fi
+          ls -lh V2rayNG/app/libs/
+
+      - name: Inject TOFU verification into CoreServiceManager.kt
+        run: |
+          python3 - <<'PY'
+          p = "V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreServiceManager.kt"
+          src = open(p, encoding="utf-8").read()
+          assert "catch (e: Exception)" in src, "catch block not found"
+          src = src.replace("catch (e: Exception)", "catch (e: Throwable)", 1)
+          marker = "coreController.startLoop(result.content, tunFd)"
+          assert marker in src, "startLoop marker not found"
+          tofu_block = """        val outboundsArr = org.json.JSONObject(result.content).optJSONArray("outbounds")
+          var outboundObj: org.json.JSONObject? = null
+          if (outboundsArr != null) {
+              for (idx in 0 until outboundsArr.length()) {
+                  val cand = outboundsArr.optJSONObject(idx)
+                  if (cand?.optJSONObject("settings")?.optJSONArray("vnext") != null) {
+                      outboundObj = cand
+                      break
+                  }
+              }
+          }
+          val vnextObj = outboundObj
+              ?.optJSONObject("settings")
+              ?.optJSONArray("vnext")
+              ?.optJSONObject(0)
+          val userObj = vnextObj?.optJSONArray("users")?.optJSONObject(0)
+          val tofuHost = vnextObj?.optString("address").orEmpty()
+          val tofuPort = vnextObj?.optInt("port", 443) ?: 443
+          val tofuUuid = userObj?.optString("id").orEmpty()
+          if (tofuHost.isNotBlank() && tofuUuid.isNotBlank()) {
+              val hintBlob = listOfNotNull(config.path, config.remarks, config.subscriptionId, config.toString()).joinToString(" ")
+              val tofuOk = com.v2ray.ang.util.TofuAttestClient.attestBeforeConnect(
+                  serverHost = tofuHost,
+                  port = tofuPort,
+                  uuid = tofuUuid,
+                  vlessUri = hintBlob,
+                  manualPath = null
+              )
+              if (!tofuOk) {
+                  error("Device key verification failed")
+              }
+          }
+
+          """
+          src = src.replace(marker, tofu_block + marker, 1)
+          open(p, "w", encoding="utf-8").write(src)
+          print("CoreServiceManager.kt patched cleanly")
+          PY
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Stable 2.3.15 TOFU APK
+        working-directory: V2rayNG
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleFdroidDebug
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2rayNG-2.3.15-tofu-apk
+          path: V2rayNG/app/build/outputs/apk/**/*.apk
+
+      - name: Publish GitHub Release v2.3.15-tofu
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete v2.3.15-tofu --yes 2>/dev/null || true
+          gh release create v2.3.15-tofu V2rayNG/app/build/outputs/apk/**/*.apk \
+            --title "v2rayNG 2.3.15 (TOFU Hardware Key)" \
+            --notes "Stable upstream 2.3.15 with TOFU device key verification and hev-socks5-tunnel."
