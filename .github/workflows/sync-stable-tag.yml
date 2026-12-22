@@ -1,0 +1,29 @@
+name: Create Stable TOFU Branch
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream release tag (e.g. 2.3.15)"
+        required: true
+        default: "2.3.15"
+
+permissions:
+  contents: write
+
+jobs:
+  sync-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fetch upstream tag and create tofu branch
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          REPO_URL="https://github.com""/2dust/v2rayNG.git"
+          git remote add upstream "$REPO_URL" || git remote set-url upstream "$REPO_URL"
+          git fetch upstream tag "$TAG"
+          git push origin "refs/tags/$TAG:refs/tags/$TAG" --force
+          git checkout -B "tofu-$TAG" "refs/tags/$TAG"
+          git push origin "tofu-$TAG" --force
