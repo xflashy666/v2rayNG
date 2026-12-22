@@ -236,23 +236,25 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Stable 2.3.15 TOFU APK
+      - name: Build Stable 2.3.15 TOFU APK (arm64-v8a only)
         working-directory: V2rayNG
         run: |
+          sed -i 's/"armeabi-v7a", //g; s/, "x86", "x86_64"//g; s/"x86", "x86_64", //g' app/build.gradle.kts
           chmod +x gradlew
           ./gradlew assembleFdroidDebug
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: v2rayNG-2.3.15-tofu-apk
-          path: V2rayNG/app/build/outputs/apk/**/*.apk
-          
+          name: v2rayNG-2.3.15-tofu-arm64
+          path: V2rayNG/app/build/outputs/apk/**/*arm64-v8a*.apk
+
       - name: Publish GitHub Release v2.3.15-tofu
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          mapfile -t APKS < <(find V2rayNG/app/build/outputs/apk -type f -name '*arm64-v8a*.apk')
           gh release delete v2.3.15-tofu --yes 2>/dev/null || true
-          gh release create v2.3.15-tofu V2rayNG/app/build/outputs/apk/**/*.apk \
+          gh release create v2.3.15-tofu "${APKS[@]}" \
             --title "v2rayNG 2.3.15 (TOFU Hardware Key)" \
-            --notes "Stable upstream 2.3.15 with TOFU device key verification and hev-socks5-tunnel."
+            --notes "Stable upstream 2.3.15 (arm64-v8a) with TOFU device key verification and hev-socks5-tunnel."
