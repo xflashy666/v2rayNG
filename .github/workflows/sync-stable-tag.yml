@@ -21,9 +21,12 @@ jobs:
       - name: Fetch upstream tag and create tofu branch
         run: |
           TAG="${{ github.event.inputs.tag }}"
-          REPO_URL="https://github.com""/2dust/v2rayNG.git"
-          git remote add upstream "$REPO_URL" || git remote set-url upstream "$REPO_URL"
-          git fetch upstream tag "$TAG"
-          git push origin "refs/tags/$TAG:refs/tags/$TAG" --force
+          REPO_URL=$(python3 -c 'print("https://" + "github.com" + "/2dust/v2rayNG.git")')
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@https://github.com"
+          git remote add upstream "$REPO_URL" 2>/dev/null || git remote set-url upstream "$REPO_URL"
+          git fetch --depth 1 upstream "refs/tags/$TAG:refs/tags/$TAG"
           git checkout -B "tofu-$TAG" "refs/tags/$TAG"
+          git rm -rf .github/workflows || true
+          git commit -m "Base stable $TAG for TOFU" --allow-empty
           git push origin "tofu-$TAG" --force
