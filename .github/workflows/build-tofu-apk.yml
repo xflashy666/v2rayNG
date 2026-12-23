@@ -46,7 +46,8 @@ jobs:
           find V2rayNG -name "TofuAttestClient.kt" -delete || true
           mkdir -p V2rayNG/app/src/main/java/com/v2ray/ang/util
           python3 - <<'PY'
-          import os
+          import textwrap
+
           kotlin_code = """package com.v2ray.ang.util
 
           import android.net.Uri
@@ -79,10 +80,6 @@ jobs:
                   val raw = manualOverride?.takeIf { it.isNotBlank() }
                       ?: runCatching { vlessUri?.let { Uri.parse(it).getQueryParameter("tofu") } }.getOrNull()
                       ?: runCatching {
-                          val m = Regex(\"\"\"(?:[?&]tofu=|["']tofu["']\\s*:\\s*["'])(/[A-Za-z0-9_/-]{3,95})\"\"\").find(vlessUri.orEmpty())
-                          m?.groupValues?.getOrNull(1)
-                      }.getOrNull()
-                      ?: runCatching {
                           val m = Regex(\"\"\"(/api/[0-9a-fA-F]{16,64})\"\"\").find(vlessUri.orEmpty())
                           m?.groupValues?.getOrNull(1)
                       }.getOrNull()
@@ -90,6 +87,7 @@ jobs:
                   val clean = raw.replace(Regex("[^A-Za-z0-9_/-]"), "").replace(Regex("/+"), "/").trimEnd('/')
                   return if (clean.isNotEmpty() && !clean.startsWith("/")) "/$clean" else clean
               }
+          
               private fun ensureKeyPair() {
                   val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
                   if (ks.containsAlias(ALIAS)) return
@@ -109,7 +107,7 @@ jobs:
                           val cert = chain?.firstOrNull() ?: throw SecurityException("Missing TOFU certificate")
                           val dn = cert.subjectX500Principal?.name.orEmpty()
                           if (!dn.contains("CN=$TOFU_SNI")) {
-                              throw SecurityException("Unexpected TOFU certificate subject: $dn")
+                              throw SecurityException("Unexpected cert: $dn")
                           }
                       }
                       override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
@@ -148,15 +146,21 @@ jobs:
                   }
               }
 
-              fun attestBeforeConnect(serverHost: String, port: Int, uuid: String, vlessUri: String?, manualPath: String?): Boolean {
-                  val path = extractTofuPath(vlessUri, manualPath)
-                  if (path.length < 4) return false
+              fun attestOrThrow(serverHost: String, port: Int, uuid: String, vlessUri: String?) {
+                  if (serverHost.isBlank() || uuid.isBlank()) {
+                      error("TOFU: missing host or uuid")
+                  }
+                  val path = extractTofuPath(vlessUri, null)
+                  if (path.length < 4) {
+                      error("TOFU: missing /api/... path in profile name")
+                  }
                   val exec = Executors.newSingleThreadExecutor()
-                  return try {
-                      exec.submit(Callable {
+                  val err: String? = try {
+                      exec.submit(Callable<String?> {
                           ensureKeyPair()
-                          val nonce = postJsonHttps(serverHost, port, "$path/challenge", JSONObject().put("uuid", uuid)).optString("nonce")
-                          if (nonce.isBlank()) return@Callable false
+                          val chResp = postJsonHttps(serverHost, port, "$path/challenge", JSONObject().put("uuid", uuid))
+                          val nonce = chResp.optString("nonce")
+                          if (nonce.isBlank()) return@Callable "TOFU: challenge rejected (${chResp.optString("error", "no nonce")})"
 
                           val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
                           val entry = ks.getEntry(ALIAS, null) as KeyStore.PrivateKeyEntry
@@ -174,24 +178,27 @@ jobs:
                               .put("platform", "AN")
                               .put("os_detail", "Android ${Build.VERSION.RELEASE}")
 
-                          postJsonHttps(serverHost, port, "$path/attest", payload).optBoolean("ok", false)
+                          val atResp = postJsonHttps(serverHost, port, "$path/attest", payload)
+                          if (!atResp.optBoolean("ok", false)) {
+                              return@Callable "TOFU: attest rejected (${atResp.optString("error", "denied")})"
+                          }
+                          null
                       }).get(10, TimeUnit.SECONDS)
-                  } catch (_: Throwable) {
-                      false
+                  } catch (t: Throwable) {
+                      "TOFU: ${t.cause?.message ?: t.message ?: t.javaClass.simpleName}"
                   } finally {
                       exec.shutdownNow()
                   }
+                  if (err != null) error(err)
               }
           }
           """
-          import textwrap
           open("V2rayNG/app/src/main/java/com/v2ray/ang/util/TofuAttestClient.kt", "w", encoding="utf-8").write(textwrap.dedent(kotlin_code))
 
           p = "V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreServiceManager.kt"
           src = open(p, encoding="utf-8").read()
           src = src.replace("package com.v2ray.ang.core\n", "package com.v2ray.ang.core\n\nimport com.v2ray.ang.util.TofuAttestClient\n", 1)
-          assert "catch (e: Exception)" in src
-          src = src.replace("catch (e: Exception)", "catch (e: Throwable)", 1)
+          src = src.replace("catch (e: Exception)", "catch (e: Throwable)")
           marker = "coreController.startLoop(result.content, tunFd)"
           assert marker in src
           tofu_block = """        val outboundsArr = org.json.JSONObject(result.content).optJSONArray("outbounds")
@@ -207,27 +214,21 @@ jobs:
                   }
                   val vnextObj = outboundObj?.optJSONObject("settings")?.optJSONArray("vnext")?.optJSONObject(0)
                   val userObj = vnextObj?.optJSONArray("users")?.optJSONObject(0)
-                  val tofuHost = vnextObj?.optString("address").orEmpty()
-                  val tofuPort = vnextObj?.optInt("port", 443) ?: 443
-                  val tofuUuid = userObj?.optString("id").orEmpty()
-                  if (tofuHost.isNotBlank() && tofuUuid.isNotBlank()) {
-                      val hintBlob = listOfNotNull(config.path, config.remarks, config.subscriptionId, config.toString()).joinToString(" ")
-                      val tofuOk = TofuAttestClient.attestBeforeConnect(
-                          serverHost = tofuHost,
-                          port = tofuPort,
-                          uuid = tofuUuid,
-                          vlessUri = hintBlob,
-                          manualPath = null
-                      )
-                      if (!tofuOk) {
-                          error("Device key verification failed")
-                      }
-                  }
+                  val tofuHost = vnextObj?.optString("address").orEmpty().ifBlank { config.server.orEmpty() }
+                  val tofuPort = vnextObj?.optInt("port", 443) ?: (config.serverPort?.toIntOrNull() ?: 443)
+                  val tofuUuid = userObj?.optString("id").orEmpty().ifBlank { config.password.orEmpty() }
+                  val hintBlob = listOfNotNull(config.remarks, config.path, config.subscriptionId, config.toString()).joinToString(" ")
+                  TofuAttestClient.attestOrThrow(
+                      serverHost = tofuHost,
+                      port = tofuPort,
+                      uuid = tofuUuid,
+                      vlessUri = hintBlob
+                  )
 
           """
           src = src.replace(marker, tofu_block + marker, 1)
           open(p, "w", encoding="utf-8").write(src)
-          print("All TOFU files written cleanly")
+          print("Patched cleanly")
           PY
 
       - uses: gradle/actions/setup-gradle@v4
