@@ -19,23 +19,13 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android NDK and build hev-socks5-tunnel
+      - name: Extract official libhev-socks5-tunnel.so from 2.3.15 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          NDK_DIR=$(ls -d "$ANDROID_SDK_ROOT/ndk/"* 2>/dev/null | sort -V | tail -n1 || true)
-          if [ -z "$NDK_DIR" ]; then
-            yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
-            NDK_DIR="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
-          fi
-          MK_FILE=$(find V2rayNG/app/src/main/jni -name "Android.mk" | head -n1)
-          echo "Found Android.mk: $MK_FILE"
-          "$NDK_DIR/ndk-build" \
-            NDK_PROJECT_PATH=V2rayNG/app/src/main/jni/hev-socks5-tunnel \
-            APP_BUILD_SCRIPT="$MK_FILE" \
-            NDK_APPLICATION_MK="$(dirname "$MK_FILE")/Application.mk" \
-            APP_ABI=arm64-v8a \
-            -j"$(nproc)"
-          mkdir -p V2rayNG/app/src/main/jniLibs/arm64-v8a
-          find V2rayNG/app/src/main/jni -name "libhev-socks5-tunnel.so" -exec cp -v {} V2rayNG/app/src/main/jniLibs/arm64-v8a/ \;
+          mkdir -p /tmp/upstream_apk V2rayNG/app/src/main/jniLibs/arm64-v8a
+          gh release download 2.3.15 --repo 2dust/v2rayNG --pattern '*arm64-v8a*.apk' --dir /tmp/upstream_apk --clobber
+          unzip -j /tmp/upstream_apk/*.apk 'lib/arm64-v8a/libhev-socks5-tunnel.so' -d V2rayNG/app/src/main/jniLibs/arm64-v8a/
           ls -lh V2rayNG/app/src/main/jniLibs/arm64-v8a/
 
       - name: Download matching libv2ray.aar for 2.3.15
