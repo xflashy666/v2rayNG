@@ -1,12 +1,19 @@
 package com.v2ray.ang.util
 
+import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONObject
+import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Socket
 import java.security.KeyPairGenerator
 import java.security.KeyStore
@@ -15,6 +22,7 @@ import java.security.Signature
 import java.security.cert.X509Certificate
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
@@ -25,6 +33,12 @@ import javax.net.ssl.X509TrustManager
 object TofuAttestClient {
     private const val ALIAS = "vpn_tofu_ec_p256"
     private const val TOFU_SNI = "tofu-gate.internal"
+
+    @Volatile
+    private var watcherExec: ScheduledExecutorService? = null
+
+    @Volatile
+    private var lastLocalIpSig: String = ""
 
     fun extractTofuPath(vlessUri: String?, manualOverride: String?): String {
         val raw = manualOverride?.takeIf { it.isNotBlank() }
@@ -40,6 +54,48 @@ object TofuAttestClient {
             ?: ""
         val clean = raw.replace(Regex("[^A-Za-z0-9_/-]"), "").replace(Regex("/+"), "/").trimEnd('/')
         return if (clean.isNotEmpty() && !clean.startsWith("/")) "/$clean" else clean
+    }
+
+    private fun getAppContext(): Context? {
+        return runCatching {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val app = atClass.getMethod("currentApplication").invoke(null) as? Application
+            app?.applicationContext
+        }.getOrNull()
+    }
+
+    private fun bindToPhysicalNetwork(sock: Socket) {
+        runCatching {
+            val ctx = getAppContext() ?: return
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val nets: Array<Network> = cm.allNetworks
+            for (net in nets) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    net.bindSocket(sock)
+                    return
+                }
+            }
+        }
+    }
+
+    private fun currentPhysicalIpSignature(): String {
+        return runCatching {
+            val list = mutableListOf<String>()
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching ""
+            for (ni in ifaces) {
+                if (!ni.isUp || ni.isLoopback) continue
+                val name = ni.name.orEmpty().lowercase()
+                if (name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("wg")) continue
+                for (addr in ni.inetAddresses) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        list.add("${ni.name}:${addr.hostAddress}")
+                    }
+                }
+            }
+            list.sorted().joinToString(",")
+        }.getOrDefault("")
     }
 
     private fun ensureKeyPair() {
@@ -69,6 +125,7 @@ object TofuAttestClient {
         val ctx = SSLContext.getInstance("TLS").apply { init(null, tm, SecureRandom()) }
         val raw = Socket().apply {
             soTimeout = 6000
+            bindToPhysicalNetwork(this)
             connect(InetSocketAddress(host, port), 6000)
         }
         val ssl = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
@@ -100,34 +157,72 @@ object TofuAttestClient {
         }
     }
 
+    private fun performSingleAttest(serverHost: String, port: Int, uuid: String, path: String): Boolean {
+        ensureKeyPair()
+        val nonce = postJsonHttps(serverHost, port, "$path/challenge", JSONObject().put("uuid", uuid)).optString("nonce")
+        if (nonce.isBlank()) return false
+
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val entry = ks.getEntry(ALIAS, null) as KeyStore.PrivateKeyEntry
+        val pubB64 = Base64.encodeToString(entry.certificate.publicKey.encoded, Base64.NO_WRAP)
+        val sig = Signature.getInstance("SHA256withECDSA").apply {
+            initSign(entry.privateKey)
+            update("$uuid:$nonce".toByteArray(Charsets.UTF_8))
+        }.sign()
+
+        val payload = JSONObject()
+            .put("uuid", uuid)
+            .put("nonce", nonce)
+            .put("pubkey", pubB64)
+            .put("signature", Base64.encodeToString(sig, Base64.NO_WRAP))
+            .put("platform", "AN")
+            .put("os_detail", "Android ${Build.VERSION.RELEASE}")
+
+        return postJsonHttps(serverHost, port, "$path/attest", payload).optBoolean("ok", false)
+    }
+
+    fun stopWatcher() {
+        runCatching { watcherExec?.shutdownNow() }
+        watcherExec = null
+    }
+
+    private fun startWatcher(serverHost: String, port: Int, uuid: String, path: String) {
+        stopWatcher()
+        lastLocalIpSig = currentPhysicalIpSignature()
+        val sched = Executors.newSingleThreadScheduledExecutor()
+        watcherExec = sched
+        var ticks = 0
+        sched.scheduleWithFixedDelay({
+            runCatching {
+                ticks++
+                val curSig = currentPhysicalIpSignature()
+                val ipChanged = curSig.isNotEmpty() && curSig != lastLocalIpSig
+                if (ipChanged) {
+                    lastLocalIpSig = curSig
+                    Thread.sleep(1200)
+                }
+                // Takoj ob spremembi vmesnika/IP-ja ali varnostno vsakih 60 sekund (30 * 2s)
+                if (ipChanged || ticks >= 30) {
+                    ticks = 0
+                    performSingleAttest(serverHost, port, uuid, path)
+                }
+            }
+        }, 2, 2, TimeUnit.SECONDS)
+    }
+
     fun attestBeforeConnect(serverHost: String, port: Int, uuid: String, vlessUri: String?, manualPath: String?): Boolean {
+        stopWatcher()
         val path = extractTofuPath(vlessUri, manualPath)
         if (path.length < 4) return false
         val exec = Executors.newSingleThreadExecutor()
         return try {
-            exec.submit(Callable {
-                ensureKeyPair()
-                val nonce = postJsonHttps(serverHost, port, "$path/challenge", JSONObject().put("uuid", uuid)).optString("nonce")
-                if (nonce.isBlank()) return@Callable false
-
-                val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-                val entry = ks.getEntry(ALIAS, null) as KeyStore.PrivateKeyEntry
-                val pubB64 = Base64.encodeToString(entry.certificate.publicKey.encoded, Base64.NO_WRAP)
-                val sig = Signature.getInstance("SHA256withECDSA").apply {
-                    initSign(entry.privateKey)
-                    update("$uuid:$nonce".toByteArray(Charsets.UTF_8))
-                }.sign()
-
-                val payload = JSONObject()
-                    .put("uuid", uuid)
-                    .put("nonce", nonce)
-                    .put("pubkey", pubB64)
-                    .put("signature", Base64.encodeToString(sig, Base64.NO_WRAP))
-                    .put("platform", "AN")
-                    .put("os_detail", "Android ${Build.VERSION.RELEASE}")
-
-                postJsonHttps(serverHost, port, "$path/attest", payload).optBoolean("ok", false)
+            val ok = exec.submit(Callable {
+                performSingleAttest(serverHost, port, uuid, path)
             }).get(10, TimeUnit.SECONDS)
+            if (ok) {
+                startWatcher(serverHost, port, uuid, path)
+            }
+            ok
         } catch (_: Throwable) {
             false
         } finally {
