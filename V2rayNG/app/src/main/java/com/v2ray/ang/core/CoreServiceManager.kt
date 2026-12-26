@@ -269,15 +269,17 @@ object CoreServiceManager {
         val timeoutMin = MmkvManager.decodeSettingsString(AppConfig.PREF_VPN_AUTO_DISCONNECT_MIN, "0")?.toIntOrNull() ?: 0
         if (timeoutMin <= 0) return
         val timeoutMs = timeoutMin * 60_000L
+        val myUid = android.os.Process.myUid()
         inactivityJob = connectionTestScope.launch {
+            var lastBytes = android.net.TrafficStats.getUidRxBytes(myUid) + android.net.TrafficStats.getUidTxBytes(myUid)
             var idleSinceMs = android.os.SystemClock.elapsedRealtime()
             while (isActive && isRunning()) {
                 delay(15_000L)
                 if (!isRunning()) break
-                val proxyBytes = queryAllOutboundTrafficStats()
-                    .filter { it.tag == AppConfig.TAG_PROXY }
-                    .sumOf { it.value }
-                if (proxyBytes > 1024L) {
+                val curBytes = android.net.TrafficStats.getUidRxBytes(myUid) + android.net.TrafficStats.getUidTxBytes(myUid)
+                val delta = if (curBytes >= lastBytes) curBytes - lastBytes else 0L
+                lastBytes = curBytes
+                if (delta > 2048L) {
                     idleSinceMs = android.os.SystemClock.elapsedRealtime()
                 } else if (android.os.SystemClock.elapsedRealtime() - idleSinceMs >= timeoutMs) {
                     LogUtil.i(AppConfig.TAG, "StartCore-Manager: Auto-disconnecting after ${timeoutMin}m of inactivity")
