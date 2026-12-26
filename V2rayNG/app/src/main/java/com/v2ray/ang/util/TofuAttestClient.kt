@@ -359,8 +359,10 @@ object TofuAttestClient {
     }
 
     fun disconnectBeforeStop(ctx: Context? = null) {
-        val st = loadHeartbeatState(ctx)
-        stopHeartbeat(ctx)
+        val c = ctx ?: getAppContext()
+        if (c != null) savedAppContext = c.applicationContext ?: c
+        val st = loadHeartbeatState(c)
+        stopHeartbeat(c)
         if (st == null || !st.optBoolean("active", false)) return
         val h = st.optString("host")
         val p = st.optInt("port", 0)
@@ -368,7 +370,7 @@ object TofuAttestClient {
         val path = st.optString("path")
         if (h.isBlank() || p <= 0 || u.isBlank() || path.length < 4) return
 
-        Thread {
+        val t = Thread {
             runCatching {
                 ensureKeyPair()
                 val nonce = postJsonHttps(h, p, "$path/challenge", JSONObject().put("uuid", u)).optString("nonce")
@@ -385,7 +387,9 @@ object TofuAttestClient {
                     .put("signature", Base64.encodeToString(sig, Base64.NO_WRAP))
                 postJsonHttps(h, p, "$path/disconnect", payload)
             }
-        }.start()
+        }
+        t.start()
+        runCatching { t.join(2000L) }
     }
     
     fun stopHeartbeat(ctx: Context? = null) {
