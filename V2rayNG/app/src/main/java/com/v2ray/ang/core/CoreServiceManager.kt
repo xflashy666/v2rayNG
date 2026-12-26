@@ -7,6 +7,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.TrafficStats
+import com.v2ray.ang.util.TofuAttestClient
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
@@ -52,6 +56,7 @@ object CoreServiceManager {
     private var processFinder: XrayProcessFinder? = null
     private var browserDialer: IDialerService? = null
     private var networkMonitor: NetworkMonitor? = null
+    private var inactivityJob: Job? = null
     private val connectionTestScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
@@ -181,6 +186,7 @@ object CoreServiceManager {
             MessageHelper.sendMsg2UI(service, AppConfig.MSG_STATE_START_SUCCESS, "")
         }
         NotificationManager.startSpeedNotification()
+        startInactivityWatcher()
         LogUtil.i(AppConfig.TAG, "StartCore-Manager: Core started successfully")
     }
 
@@ -190,6 +196,9 @@ object CoreServiceManager {
      * @return True if the core was stopped successfully, false otherwise.
      */
     fun stopCoreLoop(): Boolean {
+        inactivityJob?.cancel()
+        inactivityJob = null
+        TofuAttestClient.stopWatcher()
         connectionTestScope.coroutineContext.cancelChildren()
         val service = getService() ?: return false
 
@@ -252,6 +261,35 @@ object CoreServiceManager {
      *
      * @return True if the core is running again.
      */
+
+    private fun startInactivityWatcher() {
+        inactivityJob?.cancel()
+        inactivityJob = null
+        val timeoutMin = MmkvManager.decodeSettingsString(AppConfig.PREF_VPN_AUTO_DISCONNECT_MIN, "0")?.toIntOrNull() ?: 0
+        if (timeoutMin <= 0) return
+        val timeoutMs = timeoutMin * 60_000L
+        inactivityJob = connectionTestScope.launch {
+            var lastBytes = TrafficStats.getTotalRxBytes() + TrafficStats.getTotalTxBytes()
+            var idleSinceMs = android.os.SystemClock.elapsedRealtime()
+            while (isActive && isRunning()) {
+                delay(15_000L)
+                if (!isRunning()) break
+                val curBytes = TrafficStats.getTotalRxBytes() + TrafficStats.getTotalTxBytes()
+                val delta = if (curBytes >= lastBytes) curBytes - lastBytes else 0L
+                lastBytes = curBytes
+                if (delta > 4096L) {
+                    idleSinceMs = android.os.SystemClock.elapsedRealtime()
+                } else if (android.os.SystemClock.elapsedRealtime() - idleSinceMs >= timeoutMs) {
+                    LogUtil.i(AppConfig.TAG, "StartCore-Manager: Auto-disconnecting after ${timeoutMin}m of inactivity")
+                    withContext(Dispatchers.Main) {
+                        serviceControl?.get()?.stopService()
+                    }
+                    break
+                }
+            }
+        }
+    }
+     
     private fun reloadCore(): Boolean {
         if (isReloading) return false
         val service = getService() ?: return false
