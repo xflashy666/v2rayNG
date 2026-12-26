@@ -278,7 +278,7 @@ object CoreServiceManager {
                 val curBytes = android.net.TrafficStats.getUidRxBytes(myUid) + android.net.TrafficStats.getUidTxBytes(myUid)
                 val delta = if (curBytes >= lastBytes) curBytes - lastBytes else 0L
                 lastBytes = curBytes
-                if (delta > 2048L) {
+                if (delta > 32768L) {
                     idleSinceMs = android.os.SystemClock.elapsedRealtime()
                 } else if (android.os.SystemClock.elapsedRealtime() - idleSinceMs >= timeoutMs) {
                     LogUtil.i(AppConfig.TAG, "StartCore-Manager: Auto-disconnecting after ${timeoutMin}m of inactivity")
