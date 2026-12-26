@@ -87,11 +87,15 @@ object TofuAttestClient {
         return if (clean.isNotEmpty() && !clean.startsWith("/")) "/$clean" else clean
     }
 
+    @Volatile
+    private var savedAppContext: Context? = null
+
     private fun getAppContext(): Context? {
+        savedAppContext?.let { return it }
         return runCatching {
             val atClass = Class.forName("android.app.ActivityThread")
             val app = atClass.getMethod("currentApplication").invoke(null) as? Application
-            app?.applicationContext
+            app?.applicationContext?.also { savedAppContext = it }
         }.getOrNull()
     }
 
@@ -121,9 +125,10 @@ object TofuAttestClient {
         }.getOrNull()
     }
 
-    private fun bindToPhysicalNetwork(sock: Socket) {
+    private fun bindToPhysicalNetwork(sock: Socket, ctxOverride: Context? = null) {
         runCatching {
-            val ctx = getAppContext() ?: return
+            val ctx = ctxOverride ?: getAppContext() ?: return
+            savedAppContext = ctx.applicationContext ?: ctx
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             val nets: Array<Network> = cm.allNetworks
             for (net in nets) {
