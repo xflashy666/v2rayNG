@@ -8,7 +8,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.TrafficStats
-import com.v2ray.ang.util.TofuAttestClient
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import android.os.Build
@@ -198,7 +197,7 @@ object CoreServiceManager {
     fun stopCoreLoop(): Boolean {
         inactivityJob?.cancel()
         inactivityJob = null
-        TofuAttestClient.stopWatcher()
+        com.v2ray.ang.util.TofuAttestClient.stopWatcher()
         connectionTestScope.coroutineContext.cancelChildren()
         val service = getService() ?: return false
 
