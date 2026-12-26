@@ -323,6 +323,7 @@ class CoreVpnService : VpnService(), ServiceControl {
 //        saveVpnNetworkInfo(configName, info)
         unlockStart()
         isRunning = false
+        com.v2ray.ang.util.disconnectTofuHeartbeat(this)
 
         tun2SocksService?.stopTun2Socks()
         tun2SocksService = null
