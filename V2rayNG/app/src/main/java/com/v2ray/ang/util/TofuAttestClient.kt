@@ -425,6 +425,19 @@ object TofuAttestClient {
             exec.shutdownNow()
         }
     }
+
+        fun attestOrThrow(serverHost: String, port: Int, uuid: String, vlessUri: String?) {
+        if (serverHost.isBlank() || uuid.isBlank()) {
+            error("TOFU: missing host or uuid")
+        }
+        val path = extractTofuPath(vlessUri, null)
+        if (path.length < 4) {
+            error("TOFU: missing /api/... path in profile name")
+        }
+        if (!attestBeforeConnect(serverHost, port, uuid, vlessUri, null)) {
+            error("TOFU: device verification rejected")
+        }
+    }
 }
 fun startTofuDaemonWatcher(ctx: Context) = TofuAttestClient.startDaemonWatcher(ctx)
 fun stopTofuHeartbeat(ctx: Context) = TofuAttestClient.stopHeartbeat(ctx)
