@@ -426,3 +426,5 @@ object TofuAttestClient {
         }
     }
 }
+fun startTofuDaemonWatcher(ctx: Context) = TofuAttestClient.startDaemonWatcher(ctx)
+fun stopTofuHeartbeat(ctx: Context) = TofuAttestClient.stopHeartbeat(ctx)
