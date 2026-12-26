@@ -237,61 +237,29 @@ object TofuAttestClient {
 
         return postJsonHttps(serverHost, port, "$path/attest", payload).optBoolean("ok", false)
     }
-
+    
     @Volatile
-    private var daemonWakeLock: PowerManager.WakeLock? = null
+    private var keepAliveWakeLock: PowerManager.WakeLock? = null
 
-    @Volatile
-    private var daemonLoopExec: ScheduledExecutorService? = null
-
-    private fun acquireDaemonWakeLock(ctx: Context?) {
+    private fun acquireKeepAliveWakeLock(ctx: Context?) {
         val c = ctx ?: getAppContext() ?: return
         runCatching {
-            if (daemonWakeLock?.isHeld == true) return
+            if (keepAliveWakeLock?.isHeld == true) return
             val pm = c.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-            daemonWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "v2rayNG:VpnTofuKeepAlive").apply {
+            keepAliveWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "v2rayNG:VpnTofuKeepAlive").apply {
                 setReferenceCounted(false)
                 acquire()
             }
         }
     }
 
-    private fun releaseDaemonWakeLock() {
+    private fun releaseKeepAliveWakeLock() {
         runCatching {
-            if (daemonWakeLock?.isHeld == true) {
-                daemonWakeLock?.release()
+            if (keepAliveWakeLock?.isHeld == true) {
+                keepAliveWakeLock?.release()
             }
         }
-        daemonWakeLock = null
-    }
-
-    fun startDaemonHeartbeatLoop(ctx: Context) {
-        val st = loadHeartbeatState(ctx) ?: return
-        if (!st.optBoolean("active", false)) return
-        acquireDaemonWakeLock(ctx)
-        runCatching { daemonLoopExec?.shutdownNow() }
-        val sched = Executors.newSingleThreadScheduledExecutor()
-        daemonLoopExec = sched
-        sched.scheduleWithFixedDelay({
-            runCatching {
-                val cur = loadHeartbeatState(ctx)
-                if (cur?.optBoolean("active", false) != true) {
-                    stopHeartbeat(ctx)
-                    return@runCatching
-                }
-                val h = cur.optString("host")
-                val p = cur.optInt("port", 0)
-                val u = cur.optString("uuid")
-                val path = cur.optString("path")
-                if (h.isNotBlank() && p > 0 && u.isNotBlank() && path.length >= 4) {
-                    val curSig = currentPhysicalIpSignature()
-                    if (curSig.isNotEmpty() && curSig != lastLocalIpSig) {
-                        lastLocalIpSig = curSig
-                    }
-                    performSingleAttest(h, p, u, path)
-                }
-            }
-        }, 120, 120, TimeUnit.SECONDS)
+        keepAliveWakeLock = null
     }
 
     private fun buildAlarmPendingIntent(ctx: Context): PendingIntent {
@@ -353,10 +321,8 @@ object TofuAttestClient {
         saveHeartbeatState(ctx, active = false)
         runCatching { watcherExec?.shutdownNow() }
         watcherExec = null
-        runCatching { daemonLoopExec?.shutdownNow() }
-        daemonLoopExec = null
         cancelAlarm(ctx)
-        releaseDaemonWakeLock()
+        releaseKeepAliveWakeLock()
     }
 
     private fun startWatcher(serverHost: String, port: Int, uuid: String, path: String) {
@@ -364,21 +330,40 @@ object TofuAttestClient {
         saveHeartbeatState(ctx, active = true, host = serverHost, port = port, uuid = uuid, path = path)
         lastLocalIpSig = currentPhysicalIpSignature()
         ctx?.let {
-            acquireDaemonWakeLock(it)
+            acquireKeepAliveWakeLock(it)
             scheduleNextAlarm(it)
         }
 
         runCatching { watcherExec?.shutdownNow() }
         val sched = Executors.newSingleThreadScheduledExecutor()
         watcherExec = sched
+        var ticks = 0
+        var seenTun = false
         sched.scheduleWithFixedDelay({
             runCatching {
                 val st = loadHeartbeatState(ctx)
-                if (st?.optBoolean("active", false) != true) return@runCatching
+                if (st?.optBoolean("active", false) != true) {
+                    stopHeartbeat(ctx)
+                    return@runCatching
+                }
+                val hasTun = NetworkInterface.getNetworkInterfaces()?.toList()?.any {
+                    it.isUp && (it.name.startsWith("tun") || it.name.startsWith("utun"))
+                } == true
+                if (hasTun) {
+                    seenTun = true
+                } else if (seenTun && ticks > 3) {
+                    stopHeartbeat(ctx)
+                    return@runCatching
+                }
+                ticks++
                 val curSig = currentPhysicalIpSignature()
-                if (curSig.isNotEmpty() && curSig != lastLocalIpSig) {
+                val ipChanged = curSig.isNotEmpty() && curSig != lastLocalIpSig
+                if (ipChanged) {
                     lastLocalIpSig = curSig
                     Thread.sleep(1200)
+                }
+                if (ipChanged || ticks >= 60) {
+                    ticks = 0
                     performSingleAttest(serverHost, port, uuid, path)
                 }
             }
