@@ -238,6 +238,62 @@ object TofuAttestClient {
         return postJsonHttps(serverHost, port, "$path/attest", payload).optBoolean("ok", false)
     }
 
+    @Volatile
+    private var daemonWakeLock: PowerManager.WakeLock? = null
+
+    @Volatile
+    private var daemonLoopExec: ScheduledExecutorService? = null
+
+    private fun acquireDaemonWakeLock(ctx: Context?) {
+        val c = ctx ?: getAppContext() ?: return
+        runCatching {
+            if (daemonWakeLock?.isHeld == true) return
+            val pm = c.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            daemonWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "v2rayNG:VpnTofuKeepAlive").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseDaemonWakeLock() {
+        runCatching {
+            if (daemonWakeLock?.isHeld == true) {
+                daemonWakeLock?.release()
+            }
+        }
+        daemonWakeLock = null
+    }
+
+    fun startDaemonHeartbeatLoop(ctx: Context) {
+        val st = loadHeartbeatState(ctx) ?: return
+        if (!st.optBoolean("active", false)) return
+        acquireDaemonWakeLock(ctx)
+        runCatching { daemonLoopExec?.shutdownNow() }
+        val sched = Executors.newSingleThreadScheduledExecutor()
+        daemonLoopExec = sched
+        sched.scheduleWithFixedDelay({
+            runCatching {
+                val cur = loadHeartbeatState(ctx)
+                if (cur?.optBoolean("active", false) != true) {
+                    stopHeartbeat(ctx)
+                    return@runCatching
+                }
+                val h = cur.optString("host")
+                val p = cur.optInt("port", 0)
+                val u = cur.optString("uuid")
+                val path = cur.optString("path")
+                if (h.isNotBlank() && p > 0 && u.isNotBlank() && path.length >= 4) {
+                    val curSig = currentPhysicalIpSignature()
+                    if (curSig.isNotEmpty() && curSig != lastLocalIpSig) {
+                        lastLocalIpSig = curSig
+                    }
+                    performSingleAttest(h, p, u, path)
+                }
+            }
+        }, 120, 120, TimeUnit.SECONDS)
+    }
+
     private fun buildAlarmPendingIntent(ctx: Context): PendingIntent {
         val intent = Intent(ctx, TofuHeartbeatReceiver::class.java)
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -297,14 +353,20 @@ object TofuAttestClient {
         saveHeartbeatState(ctx, active = false)
         runCatching { watcherExec?.shutdownNow() }
         watcherExec = null
+        runCatching { daemonLoopExec?.shutdownNow() }
+        daemonLoopExec = null
         cancelAlarm(ctx)
+        releaseDaemonWakeLock()
     }
 
     private fun startWatcher(serverHost: String, port: Int, uuid: String, path: String) {
         val ctx = getAppContext()
         saveHeartbeatState(ctx, active = true, host = serverHost, port = port, uuid = uuid, path = path)
         lastLocalIpSig = currentPhysicalIpSignature()
-        ctx?.let { scheduleNextAlarm(it) }
+        ctx?.let {
+            acquireDaemonWakeLock(it)
+            scheduleNextAlarm(it)
+        }
 
         runCatching { watcherExec?.shutdownNow() }
         val sched = Executors.newSingleThreadScheduledExecutor()
