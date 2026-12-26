@@ -1,12 +1,19 @@
 package com.v2ray.ang.util
 
+import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.Application
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -30,15 +37,53 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
+class TofuHeartbeatReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        val pending = goAsync()
+        Thread {
+            var wl: PowerManager.WakeLock? = null
+            try {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "v2rayNG:TofuHeartbeat")?.apply {
+                    setReferenceCounted(false)
+                    acquire(8000L)
+                }
+                TofuAttestClient.onHeartbeatAlarm(context.applicationContext)
+            } catch (_: Throwable) {
+            } finally {
+                runCatching { if (wl?.isHeld == true) wl.release() }
+                pending.finish()
+            }
+        }.start()
+    }
+}
+
 object TofuAttestClient {
     private const val ALIAS = "vpn_tofu_ec_p256"
     private const val TOFU_SNI = "tofu-gate.internal"
+    private const val HEARTBEAT_INTERVAL_MS = 120_000L
+    private const val ALARM_REQ_CODE = 77421
 
     @Volatile
     private var watcherExec: ScheduledExecutorService? = null
 
     @Volatile
     private var lastLocalIpSig: String = ""
+
+    @Volatile
+    private var activeHost: String = ""
+
+    @Volatile
+    private var activePort: Int = 0
+
+    @Volatile
+    private var activeUuid: String = ""
+
+    @Volatile
+    private var activePath: String = ""
+
+    @Volatile
+    private var heartbeatActive: Boolean = false
 
     fun extractTofuPath(vlessUri: String?, manualOverride: String?): String {
         val raw = manualOverride?.takeIf { it.isNotBlank() }
@@ -109,7 +154,7 @@ object TofuAttestClient {
         kpg.initialize(spec)
         kpg.generateKeyPair()
     }
-
+    
     private fun createTofuSocket(host: String, port: Int): SSLSocket {
         val tm = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
@@ -181,29 +226,90 @@ object TofuAttestClient {
         return postJsonHttps(serverHost, port, "$path/attest", payload).optBoolean("ok", false)
     }
 
+    private fun buildAlarmPendingIntent(ctx: Context): PendingIntent {
+        val intent = Intent(ctx, TofuHeartbeatReceiver::class.java)
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        return PendingIntent.getBroadcast(ctx, ALARM_REQ_CODE, intent, flags)
+    }
+
+    @SuppressLint("ScheduleExactAlarm")
+    private fun scheduleNextAlarm(ctx: Context) {
+        if (!heartbeatActive) return
+        runCatching {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val pi = buildAlarmPendingIntent(ctx)
+            val triggerAt = SystemClock.elapsedRealtime() + HEARTBEAT_INTERVAL_MS
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                am.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
+        }
+    }
+
+    private fun cancelAlarm(ctx: Context?) {
+        if (ctx == null) return
+        runCatching {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            am.cancel(buildAlarmPendingIntent(ctx))
+        }
+    }
+
+    fun onHeartbeatAlarm(ctx: Context) {
+        if (!heartbeatActive) return
+        val h = activeHost
+        val p = activePort
+        val u = activeUuid
+        val path = activePath
+        if (h.isNotBlank() && p > 0 && u.isNotBlank() && path.length >= 4) {
+            runCatching {
+                val curSig = currentPhysicalIpSignature()
+                if (curSig.isNotEmpty() && curSig != lastLocalIpSig) {
+                    lastLocalIpSig = curSig
+                }
+                performSingleAttest(h, p, u, path)
+            }
+        }
+        scheduleNextAlarm(ctx)
+    }
+
     fun stopWatcher() {
+        heartbeatActive = false
+        activeHost = ""
+        activePort = 0
+        activeUuid = ""
+        activePath = ""
         runCatching { watcherExec?.shutdownNow() }
         watcherExec = null
+        cancelAlarm(getAppContext())
     }
 
     private fun startWatcher(serverHost: String, port: Int, uuid: String, path: String) {
         stopWatcher()
+        activeHost = serverHost
+        activePort = port
+        activeUuid = uuid
+        activePath = path
+        heartbeatActive = true
         lastLocalIpSig = currentPhysicalIpSignature()
+
+        getAppContext()?.let { scheduleNextAlarm(it) }
+
         val sched = Executors.newSingleThreadScheduledExecutor()
         watcherExec = sched
-        var ticks = 0
         sched.scheduleWithFixedDelay({
             runCatching {
-                ticks++
+                if (!heartbeatActive) return@runCatching
                 val curSig = currentPhysicalIpSignature()
-                val ipChanged = curSig.isNotEmpty() && curSig != lastLocalIpSig
-                if (ipChanged) {
+                if (curSig.isNotEmpty() && curSig != lastLocalIpSig) {
                     lastLocalIpSig = curSig
                     Thread.sleep(1200)
-                }
-                // Takoj ob spremembi vmesnika/IP-ja ali varnostno vsakih 60 sekund (30 * 2s)
-                if (ipChanged || ticks >= 30) {
-                    ticks = 0
                     performSingleAttest(serverHost, port, uuid, path)
                 }
             }
