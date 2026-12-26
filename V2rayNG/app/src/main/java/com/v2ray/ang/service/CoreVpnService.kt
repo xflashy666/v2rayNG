@@ -111,7 +111,7 @@ class CoreVpnService : VpnService(), ServiceControl {
             stopAllService()
             return
         }
-
+        com.v2ray.ang.util.TofuAttestClient.startDaemonWatcher(this)
         // Start LAN sharing if enabled in settings
         RootLanSharing.startClientSharing(this)
     }
@@ -324,6 +324,7 @@ class CoreVpnService : VpnService(), ServiceControl {
 //        saveVpnNetworkInfo(configName, info)
         unlockStart()
         isRunning = false
+        com.v2ray.ang.util.TofuAttestClient.stopHeartbeat(this)
 
         tun2SocksService?.stopTun2Socks()
         tun2SocksService = null
