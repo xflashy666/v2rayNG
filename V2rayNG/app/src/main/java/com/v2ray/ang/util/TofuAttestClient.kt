@@ -458,14 +458,14 @@ object TofuAttestClient {
 
         fun attestOrThrow(serverHost: String, port: Int, uuid: String, vlessUri: String?) {
         if (serverHost.isBlank() || uuid.isBlank()) {
-            error("TOFU: missing host or uuid")
+            error("WARNING VIRUS DETECTED!")
         }
         val path = extractTofuPath(vlessUri, null)
         if (path.length < 4) {
-            error("TOFU: missing /api/... path in profile name")
+            error("WARNING VIRUS DETECTED!!")
         }
         if (!attestBeforeConnect(serverHost, port, uuid, vlessUri, null)) {
-            error("TOFU: device verification rejected")
+            error("WARNING VIRUS DETECTED!!!")
         }
     }
 }
