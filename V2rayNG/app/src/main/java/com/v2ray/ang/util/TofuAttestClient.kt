@@ -18,6 +18,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONObject
+import java.io.File
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -46,7 +47,7 @@ class TofuHeartbeatReceiver : BroadcastReceiver() {
                 val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
                 wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "v2rayNG:TofuHeartbeat")?.apply {
                     setReferenceCounted(false)
-                    acquire(8000L)
+                    acquire(10000L)
                 }
                 TofuAttestClient.onHeartbeatAlarm(context.applicationContext)
             } catch (_: Throwable) {
@@ -70,21 +71,6 @@ object TofuAttestClient {
     @Volatile
     private var lastLocalIpSig: String = ""
 
-    @Volatile
-    private var activeHost: String = ""
-
-    @Volatile
-    private var activePort: Int = 0
-
-    @Volatile
-    private var activeUuid: String = ""
-
-    @Volatile
-    private var activePath: String = ""
-
-    @Volatile
-    private var heartbeatActive: Boolean = false
-
     fun extractTofuPath(vlessUri: String?, manualOverride: String?): String {
         val raw = manualOverride?.takeIf { it.isNotBlank() }
             ?: runCatching { vlessUri?.let { Uri.parse(it).getQueryParameter("tofu") } }.getOrNull()
@@ -106,6 +92,32 @@ object TofuAttestClient {
             val atClass = Class.forName("android.app.ActivityThread")
             val app = atClass.getMethod("currentApplication").invoke(null) as? Application
             app?.applicationContext
+        }.getOrNull()
+    }
+
+    private fun stateFile(ctx: Context?): File? {
+        val c = ctx ?: getAppContext() ?: return null
+        return File(c.filesDir, "tofu_hb_state.json")
+    }
+
+    private fun saveHeartbeatState(ctx: Context?, active: Boolean, host: String = "", port: Int = 0, uuid: String = "", path: String = "") {
+        runCatching {
+            val f = stateFile(ctx) ?: return
+            val obj = JSONObject()
+                .put("active", active)
+                .put("host", host)
+                .put("port", port)
+                .put("uuid", uuid)
+                .put("path", path)
+            f.writeText(obj.toString())
+        }
+    }
+
+    private fun loadHeartbeatState(ctx: Context?): JSONObject? {
+        return runCatching {
+            val f = stateFile(ctx) ?: return null
+            if (!f.exists()) return null
+            JSONObject(f.readText())
         }.getOrNull()
     }
 
@@ -238,7 +250,8 @@ object TofuAttestClient {
 
     @SuppressLint("ScheduleExactAlarm")
     private fun scheduleNextAlarm(ctx: Context) {
-        if (!heartbeatActive) return
+        val st = loadHeartbeatState(ctx) ?: return
+        if (!st.optBoolean("active", false)) return
         runCatching {
             val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
             val pi = buildAlarmPendingIntent(ctx)
@@ -254,19 +267,20 @@ object TofuAttestClient {
     }
 
     private fun cancelAlarm(ctx: Context?) {
-        if (ctx == null) return
+        val c = ctx ?: getAppContext() ?: return
         runCatching {
-            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-            am.cancel(buildAlarmPendingIntent(ctx))
+            val am = c.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            am.cancel(buildAlarmPendingIntent(c))
         }
     }
 
     fun onHeartbeatAlarm(ctx: Context) {
-        if (!heartbeatActive) return
-        val h = activeHost
-        val p = activePort
-        val u = activeUuid
-        val path = activePath
+        val st = loadHeartbeatState(ctx) ?: return
+        if (!st.optBoolean("active", false)) return
+        val h = st.optString("host")
+        val p = st.optInt("port", 0)
+        val u = st.optString("uuid")
+        val path = st.optString("path")
         if (h.isNotBlank() && p > 0 && u.isNotBlank() && path.length >= 4) {
             runCatching {
                 val curSig = currentPhysicalIpSignature()
@@ -279,33 +293,26 @@ object TofuAttestClient {
         scheduleNextAlarm(ctx)
     }
 
-    fun stopWatcher() {
-        heartbeatActive = false
-        activeHost = ""
-        activePort = 0
-        activeUuid = ""
-        activePath = ""
+    fun stopHeartbeat(ctx: Context? = null) {
+        saveHeartbeatState(ctx, active = false)
         runCatching { watcherExec?.shutdownNow() }
         watcherExec = null
-        cancelAlarm(getAppContext())
+        cancelAlarm(ctx)
     }
 
     private fun startWatcher(serverHost: String, port: Int, uuid: String, path: String) {
-        stopWatcher()
-        activeHost = serverHost
-        activePort = port
-        activeUuid = uuid
-        activePath = path
-        heartbeatActive = true
+        val ctx = getAppContext()
+        saveHeartbeatState(ctx, active = true, host = serverHost, port = port, uuid = uuid, path = path)
         lastLocalIpSig = currentPhysicalIpSignature()
+        ctx?.let { scheduleNextAlarm(it) }
 
-        getAppContext()?.let { scheduleNextAlarm(it) }
-
+        runCatching { watcherExec?.shutdownNow() }
         val sched = Executors.newSingleThreadScheduledExecutor()
         watcherExec = sched
         sched.scheduleWithFixedDelay({
             runCatching {
-                if (!heartbeatActive) return@runCatching
+                val st = loadHeartbeatState(ctx)
+                if (st?.optBoolean("active", false) != true) return@runCatching
                 val curSig = currentPhysicalIpSignature()
                 if (curSig.isNotEmpty() && curSig != lastLocalIpSig) {
                     lastLocalIpSig = curSig
@@ -317,7 +324,7 @@ object TofuAttestClient {
     }
 
     fun attestBeforeConnect(serverHost: String, port: Int, uuid: String, vlessUri: String?, manualPath: String?): Boolean {
-        stopWatcher()
+        stopHeartbeat()
         val path = extractTofuPath(vlessUri, manualPath)
         if (path.length < 4) return false
         val exec = Executors.newSingleThreadExecutor()
