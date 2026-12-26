@@ -145,6 +145,7 @@ fun SettingsScreen(
     var hevTunLogLevel by rememberMmkvString(AppConfig.PREF_HEV_TUNNEL_LOGLEVEL, AppConfig.DEFAULT_HEV_TUNNEL_LOGLEVEL)
     var hevTunRwTimeout by rememberMmkvString(AppConfig.PREF_HEV_TUNNEL_RW_TIMEOUT, "")
     var useHevTun by rememberMmkvBool(AppConfig.PREF_USE_HEV_TUNNEL, true)
+    var vpnAutoDisconnectMin by rememberMmkvString(AppConfig.PREF_VPN_AUTO_DISCONNECT_MIN, "0")
 
     var enableLocalProxy by rememberMmkvBool(AppConfig.PREF_ENABLE_LOCAL_PROXY, true)
     var socksPort by rememberMmkvString(AppConfig.PREF_SOCKS_PORT, "")
@@ -398,6 +399,35 @@ fun SettingsScreen(
                     keyboardNumber = true,
                     onValueChanged = { hevTunRwTimeout = it }
                 )
+                val context = androidx.compose.ui.platform.LocalContext.current
+                SettingsListItem(
+                    title = "Auto-Disconnect on Inactivity",
+                    entries = listOf("Off", "1 min", "3 min", "5 min", "10 min", "15 min"),
+                    values = listOf("0", "1", "3", "5", "10", "15"),
+                    selectedValue = vpnAutoDisconnectMin,
+                    enabled = isVpn,
+                    onSelected = { vpnAutoDisconnectMin = it }
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    SettingsMenuItem(
+                        title = "Ignore Battery Optimizations",
+                        subtitle = "Keep 2-min VPN heartbeat active while screen is locked",
+                        onClick = {
+                            runCatching {
+                                val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+                                if (pm != null && !pm.isIgnoringBatteryOptimizations(context.packageName)) {
+                                    val i = Intent(
+                                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                        android.net.Uri.parse("package:${context.packageName}")
+                                    )
+                                    context.startActivity(i)
+                                } else {
+                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                }
+                            }
+                        }
+                    )
+                }
             }
 
             CollapsiblePreferenceGroupHeader(
