@@ -303,9 +303,20 @@ object TofuAttestClient {
         }
     }
 
+    private fun hasActiveTun(): Boolean {
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList()?.any {
+                it.isUp && (it.name.startsWith("tun") || it.name.startsWith("utun"))
+            } == true
+        }.getOrDefault(false)
+    }
+
     fun onHeartbeatAlarm(ctx: Context) {
         val st = loadHeartbeatState(ctx) ?: return
-        if (!st.optBoolean("active", false)) return
+        if (!st.optBoolean("active", false) || !hasActiveTun()) {
+            stopHeartbeat(ctx)
+            return
+        }
         val h = st.optString("host")
         val p = st.optInt("port", 0)
         val u = st.optString("uuid")
@@ -421,12 +432,10 @@ object TofuAttestClient {
                     stopHeartbeat(ctx)
                     return@runCatching
                 }
-                val hasTun = NetworkInterface.getNetworkInterfaces()?.toList()?.any {
-                    it.isUp && (it.name.startsWith("tun") || it.name.startsWith("utun"))
-                } == true
+                val hasTun = hasActiveTun()
                 if (hasTun) {
                     seenTun = true
-                } else if (seenTun && ticks > 3) {
+                } else if (seenTun && ticks > 2) {
                     stopHeartbeat(ctx)
                     return@runCatching
                 }
@@ -438,6 +447,10 @@ object TofuAttestClient {
                     Thread.sleep(1200)
                 }
                 if (ipChanged || ticks >= 60) {
+                    if (!hasActiveTun() && seenTun) {
+                        stopHeartbeat(ctx)
+                        return@runCatching
+                    }
                     ticks = 0
                     performSingleAttest(serverHost, port, uuid, path)
                 }
