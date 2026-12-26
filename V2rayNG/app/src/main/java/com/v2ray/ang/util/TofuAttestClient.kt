@@ -317,6 +317,42 @@ object TofuAttestClient {
         scheduleNextAlarm(ctx)
     }
 
+    fun startDaemonWatcher(ctx: Context) {
+        val st = loadHeartbeatState(ctx) ?: return
+        if (!st.optBoolean("active", false)) return
+        val h = st.optString("host")
+        val p = st.optInt("port", 0)
+        val u = st.optString("uuid")
+        val path = st.optString("path")
+        if (h.isBlank() || p <= 0 || u.isBlank() || path.length < 4) return
+
+        acquireKeepAliveWakeLock(ctx)
+        runCatching { watcherExec?.shutdownNow() }
+        val sched = Executors.newSingleThreadScheduledExecutor()
+        watcherExec = sched
+        var ticks = 0
+        sched.scheduleWithFixedDelay({
+            runCatching {
+                val cur = loadHeartbeatState(ctx)
+                if (cur?.optBoolean("active", false) != true) {
+                    stopHeartbeat(ctx)
+                    return@runCatching
+                }
+                ticks++
+                val curSig = currentPhysicalIpSignature()
+                val ipChanged = curSig.isNotEmpty() && curSig != lastLocalIpSig
+                if (ipChanged) {
+                    lastLocalIpSig = curSig
+                    Thread.sleep(1200)
+                }
+                if (ipChanged || ticks >= 60) {
+                    ticks = 0
+                    performSingleAttest(h, p, u, path)
+                }
+            }
+        }, 2, 2, TimeUnit.SECONDS)
+    }
+    
     fun stopHeartbeat(ctx: Context? = null) {
         saveHeartbeatState(ctx, active = false)
         runCatching { watcherExec?.shutdownNow() }
