@@ -197,7 +197,6 @@ object CoreServiceManager {
     fun stopCoreLoop(): Boolean {
         inactivityJob?.cancel()
         inactivityJob = null
-        com.v2ray.ang.util.TofuAttestClient.stopWatcher()
         connectionTestScope.coroutineContext.cancelChildren()
         val service = getService() ?: return false
 
