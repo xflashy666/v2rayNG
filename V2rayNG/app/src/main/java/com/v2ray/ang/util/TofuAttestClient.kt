@@ -352,6 +352,36 @@ object TofuAttestClient {
             }
         }, 2, 2, TimeUnit.SECONDS)
     }
+
+    fun disconnectBeforeStop(ctx: Context? = null) {
+        val st = loadHeartbeatState(ctx)
+        stopHeartbeat(ctx)
+        if (st == null || !st.optBoolean("active", false)) return
+        val h = st.optString("host")
+        val p = st.optInt("port", 0)
+        val u = st.optString("uuid")
+        val path = st.optString("path")
+        if (h.isBlank() || p <= 0 || u.isBlank() || path.length < 4) return
+
+        Thread {
+            runCatching {
+                ensureKeyPair()
+                val nonce = postJsonHttps(h, p, "$path/challenge", JSONObject().put("uuid", u)).optString("nonce")
+                if (nonce.isBlank()) return@runCatching
+                val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                val entry = ks.getEntry(ALIAS, null) as KeyStore.PrivateKeyEntry
+                val sig = Signature.getInstance("SHA256withECDSA").apply {
+                    initSign(entry.privateKey)
+                    update("$u:$nonce".toByteArray(Charsets.UTF_8))
+                }.sign()
+                val payload = JSONObject()
+                    .put("uuid", u)
+                    .put("nonce", nonce)
+                    .put("signature", Base64.encodeToString(sig, Base64.NO_WRAP))
+                postJsonHttps(h, p, "$path/disconnect", payload)
+            }
+        }.start()
+    }
     
     fun stopHeartbeat(ctx: Context? = null) {
         saveHeartbeatState(ctx, active = false)
@@ -441,3 +471,4 @@ object TofuAttestClient {
 }
 fun startTofuDaemonWatcher(ctx: Context) = TofuAttestClient.startDaemonWatcher(ctx)
 fun stopTofuHeartbeat(ctx: Context) = TofuAttestClient.stopHeartbeat(ctx)
+fun disconnectTofuHeartbeat(ctx: Context) = TofuAttestClient.disconnectBeforeStop(ctx)
