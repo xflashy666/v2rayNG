@@ -197,6 +197,9 @@ object CoreServiceManager {
     fun stopCoreLoop(): Boolean {
         inactivityJob?.cancel()
         inactivityJob = null
+        getService()?.let { com.v2ray.ang.util.TofuAttestClient.stopHeartbeat(it) }
+        inactivityJob?.cancel()
+        inactivityJob = null
         connectionTestScope.coroutineContext.cancelChildren()
         val service = getService() ?: return false
 
@@ -267,15 +270,14 @@ object CoreServiceManager {
         if (timeoutMin <= 0) return
         val timeoutMs = timeoutMin * 60_000L
         inactivityJob = connectionTestScope.launch {
-            var lastBytes = TrafficStats.getTotalRxBytes() + TrafficStats.getTotalTxBytes()
             var idleSinceMs = android.os.SystemClock.elapsedRealtime()
             while (isActive && isRunning()) {
                 delay(15_000L)
                 if (!isRunning()) break
-                val curBytes = TrafficStats.getTotalRxBytes() + TrafficStats.getTotalTxBytes()
-                val delta = if (curBytes >= lastBytes) curBytes - lastBytes else 0L
-                lastBytes = curBytes
-                if (delta > 4096L) {
+                val proxyBytes = queryAllOutboundTrafficStats()
+                    .filter { it.tag == AppConfig.TAG_PROXY }
+                    .sumOf { it.value }
+                if (proxyBytes > 1024L) {
                     idleSinceMs = android.os.SystemClock.elapsedRealtime()
                 } else if (android.os.SystemClock.elapsedRealtime() - idleSinceMs >= timeoutMs) {
                     LogUtil.i(AppConfig.TAG, "StartCore-Manager: Auto-disconnecting after ${timeoutMin}m of inactivity")
