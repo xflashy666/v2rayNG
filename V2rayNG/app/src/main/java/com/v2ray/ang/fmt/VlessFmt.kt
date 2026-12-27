@@ -28,7 +28,7 @@ object VlessFmt : FmtBase() {
         config.method = queryParam["encryption"] ?: "none"
 
         getItemFormQuery(config, queryParam)
-
+        config.tofuPath = queryParam["tofu"]?.trim()?.takeIf { it.isNotEmpty() }
         return config
     }
 
