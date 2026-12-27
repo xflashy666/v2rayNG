@@ -67,12 +67,14 @@ jobs:
                   val tofuHost = vnextObj?.optString("address").orEmpty().ifBlank { config.server.orEmpty() }
                   val tofuPort = vnextObj?.optInt("port", 443) ?: (config.serverPort?.toIntOrNull() ?: 443)
                   val tofuUuid = userObj?.optString("id").orEmpty().ifBlank { config.password.orEmpty() }
-                  val hintBlob = listOfNotNull(config.remarks, config.path, config.subscriptionId, config.toString()).joinToString(" ")
+                  val tofuSni = config.sni.orEmpty().trim()
+                  val hintBlob = listOfNotNull(config.tofuPath, config.remarks, config.path, config.subscriptionId, config.toString()).joinToString(" ")
                   TofuAttestClient.attestOrThrow(
                       serverHost = tofuHost,
                       port = tofuPort,
                       uuid = tofuUuid,
-                      vlessUri = hintBlob
+                      vlessUri = hintBlob,
+                      sni = tofuSni
                   )
 
           """
