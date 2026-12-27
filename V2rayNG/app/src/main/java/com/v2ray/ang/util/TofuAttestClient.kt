@@ -61,7 +61,7 @@ class TofuHeartbeatReceiver : BroadcastReceiver() {
 
 object TofuAttestClient {
     private const val ALIAS = "vpn_tofu_ec_p256"
-    private const val DEFAULT_SNI = "https://apple.com"
+    private const val DEFAULT_SNI = "https://microsoft.com"
     private const val HEARTBEAT_INTERVAL_MS = 120_000L
     private const val ALARM_REQ_CODE = 77421
 
