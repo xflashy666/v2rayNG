@@ -402,8 +402,8 @@ fun SettingsScreen(
                 val context = androidx.compose.ui.platform.LocalContext.current
                 SettingsListItem(
                     title = "Auto-Disconnect on Inactivity",
-                    entries = listOf("Off", "1 min", "3 min", "5 min", "10 min", "15 min"),
-                    values = listOf("0", "1", "3", "5", "10", "15"),
+                    entries = listOf("Off", "1 min", "3 min", "5 min", "10 min", "15 min", "30 min", "60 min", "120 min", "180 min"),
+                    values = listOf("0", "1", "3", "5", "10", "15", "30", "60", "120", "180"),
                     selectedValue = vpnAutoDisconnectMin,
                     enabled = isVpn,
                     onSelected = { vpnAutoDisconnectMin = it }
