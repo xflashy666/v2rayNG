@@ -1,5 +1,12 @@
 package com.v2ray.ang.ui.server
 
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -72,6 +79,16 @@ class ServerVlessActivity : BaseServerActivity() {
             state.flow,
             flowOptions,
             { state.flow = it }
+        )
+        OutlinedTextField(
+            value = state.tofuPath,
+            onValueChange = { state.tofuPath = it },
+            label = { Text("TOFU Secret Path") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp)
         )
     }
 }
