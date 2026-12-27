@@ -61,7 +61,7 @@ class TofuHeartbeatReceiver : BroadcastReceiver() {
 
 object TofuAttestClient {
     private const val ALIAS = "vpn_tofu_ec_p256"
-    private const val TOFU_SNI = "tofu-gate.internal"
+    private const val DEFAULT_SNI = "https://apple.com"
     private const val HEARTBEAT_INTERVAL_MS = 120_000L
     private const val ALARM_REQ_CODE = 77421
 
@@ -71,6 +71,12 @@ object TofuAttestClient {
     @Volatile
     private var lastLocalIpSig: String = ""
 
+    @Volatile
+    private var activeSni: String = DEFAULT_SNI
+
+    @Volatile
+    private var savedAppContext: Context? = null
+    
     fun extractTofuPath(vlessUri: String?, manualOverride: String?): String {
         val raw = manualOverride?.takeIf { it.isNotBlank() }
             ?: runCatching { vlessUri?.let { Uri.parse(it).getQueryParameter("tofu") } }.getOrNull()
@@ -87,9 +93,6 @@ object TofuAttestClient {
         return if (clean.isNotEmpty() && !clean.startsWith("/")) "/$clean" else clean
     }
 
-    @Volatile
-    private var savedAppContext: Context? = null
-
     private fun getAppContext(): Context? {
         savedAppContext?.let { return it }
         return runCatching {
@@ -104,7 +107,7 @@ object TofuAttestClient {
         return File(c.filesDir, "tofu_hb_state.json")
     }
 
-    private fun saveHeartbeatState(ctx: Context?, active: Boolean, host: String = "", port: Int = 0, uuid: String = "", path: String = "") {
+    private fun saveHeartbeatState(ctx: Context?, active: Boolean, host: String = "", port: Int = 0, uuid: String = "", path: String = "", sni: String = "") {
         runCatching {
             val f = stateFile(ctx) ?: return
             val obj = JSONObject()
@@ -113,6 +116,7 @@ object TofuAttestClient {
                 .put("port", port)
                 .put("uuid", uuid)
                 .put("path", path)
+                .put("sni", sni)
             f.writeText(obj.toString())
         }
     }
@@ -172,43 +176,43 @@ object TofuAttestClient {
         kpg.generateKeyPair()
     }
     
-    private fun createTofuSocket(host: String, port: Int): SSLSocket {
+    private fun createTofuSocket(host: String, port: Int, bypassVpn: Boolean = true, sniOverride: String = ""): SSLSocket {
+        val sniToUse = sniOverride.ifBlank { activeSni }.ifBlank { DEFAULT_SNI }
         val tm = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                val cert = chain?.firstOrNull() ?: throw SecurityException("Missing TOFU certificate")
-                val dn = cert.subjectX500Principal?.name.orEmpty()
-                if (!dn.contains("CN=$TOFU_SNI")) {
-                    throw SecurityException("Unexpected TOFU certificate subject: $dn")
-                }
+                if (chain.isNullOrEmpty()) throw SecurityException("Missing server certificate")
             }
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         })
         val ctx = SSLContext.getInstance("TLS").apply { init(null, tm, SecureRandom()) }
         val raw = Socket().apply {
-            soTimeout = 6000
-            bindToPhysicalNetwork(this)
-            connect(InetSocketAddress(host, port), 6000)
+            soTimeout = 7000
+            if (bypassVpn) {
+                bindToPhysicalNetwork(this)
+            }
+            connect(InetSocketAddress(host, port), 7000)
         }
         val ssl = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
         val params = ssl.sslParameters
-        params.serverNames = listOf(SNIHostName(TOFU_SNI))
+        params.serverNames = listOf(SNIHostName(sniToUse))
         ssl.sslParameters = params
         ssl.startHandshake()
         return ssl
     }
 
-    private fun postJsonHttps(host: String, port: Int, fullPath: String, body: JSONObject): JSONObject {
+    private fun postJsonHttps(host: String, port: Int, fullPath: String, body: JSONObject, bypassVpn: Boolean = true, sniOverride: String = ""): JSONObject {
+        val sniToUse = sniOverride.ifBlank { activeSni }.ifBlank { DEFAULT_SNI }
         val payloadBytes = body.toString().toByteArray(Charsets.UTF_8)
         val req = buildString {
             append("POST ").append(fullPath).append(" HTTP/1.1\r\n")
-            append("Host: ").append(TOFU_SNI).append("\r\n")
+            append("Host: ").append(sniToUse).append("\r\n")
             append("Content-Type: application/json\r\n")
             append("Content-Length: ").append(payloadBytes.size).append("\r\n")
             append("Connection: close\r\n\r\n")
         }.toByteArray(Charsets.US_ASCII)
 
-        createTofuSocket(host, port).use { sock ->
+        createTofuSocket(host, port, bypassVpn, sniToUse).use { sock ->
             val out = sock.outputStream
             out.write(req)
             out.write(payloadBytes)
@@ -219,9 +223,9 @@ object TofuAttestClient {
         }
     }
 
-    private fun performSingleAttest(serverHost: String, port: Int, uuid: String, path: String): Boolean {
+    private fun performSingleAttest(serverHost: String, port: Int, uuid: String, path: String, bypassVpn: Boolean = true, sniOverride: String = ""): Boolean {
         ensureKeyPair()
-        val nonce = postJsonHttps(serverHost, port, "$path/challenge", JSONObject().put("uuid", uuid)).optString("nonce")
+        val nonce = postJsonHttps(serverHost, port, "$path/challenge", JSONObject().put("uuid", uuid), bypassVpn, sniOverride).optString("nonce")
         if (nonce.isBlank()) return false
 
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -240,9 +244,9 @@ object TofuAttestClient {
             .put("platform", "AN")
             .put("os_detail", "Android ${Build.VERSION.RELEASE}")
 
-        return postJsonHttps(serverHost, port, "$path/attest", payload).optBoolean("ok", false)
+        return postJsonHttps(serverHost, port, "$path/attest", payload, bypassVpn, sniOverride).optBoolean("ok", false)
     }
-    
+
     @Volatile
     private var keepAliveWakeLock: PowerManager.WakeLock? = null
 
@@ -266,7 +270,7 @@ object TofuAttestClient {
         }
         keepAliveWakeLock = null
     }
-
+    
     private fun buildAlarmPendingIntent(ctx: Context): PendingIntent {
         val intent = Intent(ctx, TofuHeartbeatReceiver::class.java)
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -321,52 +325,17 @@ object TofuAttestClient {
         val p = st.optInt("port", 0)
         val u = st.optString("uuid")
         val path = st.optString("path")
+        val sni = st.optString("sni")
         if (h.isNotBlank() && p > 0 && u.isNotBlank() && path.length >= 4) {
             runCatching {
                 val curSig = currentPhysicalIpSignature()
                 if (curSig.isNotEmpty() && curSig != lastLocalIpSig) {
                     lastLocalIpSig = curSig
                 }
-                performSingleAttest(h, p, u, path)
+                performSingleAttest(h, p, u, path, bypassVpn = false, sniOverride = sni)
             }
         }
         scheduleNextAlarm(ctx)
-    }
-
-    fun startDaemonWatcher(ctx: Context) {
-        val st = loadHeartbeatState(ctx) ?: return
-        if (!st.optBoolean("active", false)) return
-        val h = st.optString("host")
-        val p = st.optInt("port", 0)
-        val u = st.optString("uuid")
-        val path = st.optString("path")
-        if (h.isBlank() || p <= 0 || u.isBlank() || path.length < 4) return
-
-        acquireKeepAliveWakeLock(ctx)
-        runCatching { watcherExec?.shutdownNow() }
-        val sched = Executors.newSingleThreadScheduledExecutor()
-        watcherExec = sched
-        var ticks = 0
-        sched.scheduleWithFixedDelay({
-            runCatching {
-                val cur = loadHeartbeatState(ctx)
-                if (cur?.optBoolean("active", false) != true) {
-                    stopHeartbeat(ctx)
-                    return@runCatching
-                }
-                ticks++
-                val curSig = currentPhysicalIpSignature()
-                val ipChanged = curSig.isNotEmpty() && curSig != lastLocalIpSig
-                if (ipChanged) {
-                    lastLocalIpSig = curSig
-                    Thread.sleep(1200)
-                }
-                if (ipChanged || ticks >= 60) {
-                    ticks = 0
-                    performSingleAttest(h, p, u, path)
-                }
-            }
-        }, 2, 2, TimeUnit.SECONDS)
     }
 
     fun disconnectBeforeStop(ctx: Context? = null) {
@@ -379,12 +348,13 @@ object TofuAttestClient {
         val p = st.optInt("port", 0)
         val u = st.optString("uuid")
         val path = st.optString("path")
+        val sni = st.optString("sni")
         if (h.isBlank() || p <= 0 || u.isBlank() || path.length < 4) return
 
         val t = Thread {
             runCatching {
                 ensureKeyPair()
-                val nonce = postJsonHttps(h, p, "$path/challenge", JSONObject().put("uuid", u)).optString("nonce")
+                val nonce = postJsonHttps(h, p, "$path/challenge", JSONObject().put("uuid", u), bypassVpn = false, sniOverride = sni).optString("nonce")
                 if (nonce.isBlank()) return@runCatching
                 val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
                 val entry = ks.getEntry(ALIAS, null) as KeyStore.PrivateKeyEntry
@@ -396,13 +366,13 @@ object TofuAttestClient {
                     .put("uuid", u)
                     .put("nonce", nonce)
                     .put("signature", Base64.encodeToString(sig, Base64.NO_WRAP))
-                postJsonHttps(h, p, "$path/disconnect", payload)
+                postJsonHttps(h, p, "$path/disconnect", payload, bypassVpn = false, sniOverride = sni)
             }
         }
         t.start()
-        runCatching { t.join(2000L) }
+        runCatching { t.join(1500L) }
     }
-    
+
     fun stopHeartbeat(ctx: Context? = null) {
         saveHeartbeatState(ctx, active = false)
         runCatching { watcherExec?.shutdownNow() }
@@ -411,9 +381,9 @@ object TofuAttestClient {
         releaseKeepAliveWakeLock()
     }
 
-    private fun startWatcher(serverHost: String, port: Int, uuid: String, path: String) {
+    private fun startWatcher(serverHost: String, port: Int, uuid: String, path: String, sni: String) {
         val ctx = getAppContext()
-        saveHeartbeatState(ctx, active = true, host = serverHost, port = port, uuid = uuid, path = path)
+        saveHeartbeatState(ctx, active = true, host = serverHost, port = port, uuid = uuid, path = path, sni = sni)
         lastLocalIpSig = currentPhysicalIpSignature()
         ctx?.let {
             acquireKeepAliveWakeLock(it)
@@ -452,23 +422,25 @@ object TofuAttestClient {
                         return@runCatching
                     }
                     ticks = 0
-                    performSingleAttest(serverHost, port, uuid, path)
+                    performSingleAttest(serverHost, port, uuid, path, bypassVpn = !hasActiveTun(), sniOverride = sni)
                 }
             }
         }, 2, 2, TimeUnit.SECONDS)
     }
 
-    fun attestBeforeConnect(serverHost: String, port: Int, uuid: String, vlessUri: String?, manualPath: String?): Boolean {
+    fun attestBeforeConnect(serverHost: String, port: Int, uuid: String, vlessUri: String?, manualPath: String?, sni: String = ""): Boolean {
         stopHeartbeat()
+        val sniClean = sni.trim().removePrefix("https://").removePrefix("http://").substringBefore("/").ifBlank { DEFAULT_SNI }
+        activeSni = sniClean
         val path = extractTofuPath(vlessUri, manualPath)
         if (path.length < 4) return false
         val exec = Executors.newSingleThreadExecutor()
         return try {
             val ok = exec.submit(Callable {
-                performSingleAttest(serverHost, port, uuid, path)
+                performSingleAttest(serverHost, port, uuid, path, bypassVpn = true, sniOverride = sniClean)
             }).get(10, TimeUnit.SECONDS)
             if (ok) {
-                startWatcher(serverHost, port, uuid, path)
+                startWatcher(serverHost, port, uuid, path, sniClean)
             }
             ok
         } catch (_: Throwable) {
@@ -478,7 +450,7 @@ object TofuAttestClient {
         }
     }
 
-        fun attestOrThrow(serverHost: String, port: Int, uuid: String, vlessUri: String?) {
+    fun attestOrThrow(serverHost: String, port: Int, uuid: String, vlessUri: String?, sni: String = "") {
         if (serverHost.isBlank() || uuid.isBlank()) {
             error("WARNING VIRUS DETECTED!")
         }
@@ -486,11 +458,10 @@ object TofuAttestClient {
         if (path.length < 4) {
             error("WARNING VIRUS DETECTED!!")
         }
-        if (!attestBeforeConnect(serverHost, port, uuid, vlessUri, null)) {
+        if (!attestBeforeConnect(serverHost, port, uuid, vlessUri, null, sni)) {
             error("WARNING VIRUS DETECTED!!!")
         }
     }
 }
-fun startTofuDaemonWatcher(ctx: Context) = TofuAttestClient.startDaemonWatcher(ctx)
-fun stopTofuHeartbeat(ctx: Context) = TofuAttestClient.stopHeartbeat(ctx)
+
 fun disconnectTofuHeartbeat(ctx: Context) = TofuAttestClient.disconnectBeforeStop(ctx)
