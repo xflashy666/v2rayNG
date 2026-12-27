@@ -83,7 +83,7 @@ class ServerVlessActivity : BaseServerActivity() {
         OutlinedTextField(
             value = state.tofuPath,
             onValueChange = { state.tofuPath = it },
-            label = { Text("TOFU Secret Path") },
+            label = { Text("Road to Perdition") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier
