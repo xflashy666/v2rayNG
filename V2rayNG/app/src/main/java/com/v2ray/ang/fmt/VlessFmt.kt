@@ -41,6 +41,7 @@ object VlessFmt : FmtBase() {
     fun toUri(config: ProfileItem): String {
         val dicQuery = getQueryDic(config)
         dicQuery["encryption"] = config.method ?: "none"
+        config.tofuPath?.takeIf { it.isNotBlank() }?.let { dicQuery["tofu"] = it }
 
         return toUri(config, config.password, dicQuery)
     }
