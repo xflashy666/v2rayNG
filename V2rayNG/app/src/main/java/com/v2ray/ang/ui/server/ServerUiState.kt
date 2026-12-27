@@ -63,6 +63,7 @@ class ServerUiState(
     echConfigList: String = "",
     verifyPeerCertByName: String = "",
     pinnedCA256: String = "",
+    tofuPath: String = "",
     isFetchingCert: Boolean = false
 ) {
     var configType by mutableStateOf(configType)
@@ -112,6 +113,7 @@ class ServerUiState(
     var echConfigList by mutableStateOf(echConfigList)
     var verifyPeerCertByName by mutableStateOf(verifyPeerCertByName)
     var pinnedCA256 by mutableStateOf(pinnedCA256)
+    var tofuPath by mutableStateOf(tofuPath)
     var isFetchingCert by mutableStateOf(isFetchingCert)
 
     var isRemarksError by mutableStateOf(false)
@@ -185,6 +187,7 @@ class ServerUiState(
             echConfigList = echConfigList,
             verifyPeerCertByName = verifyPeerCertByName,
             pinnedCA256 = pinnedCA256
+            tofuPath = tofuPath.nullIfBlank()
         )
     }
 
@@ -240,6 +243,7 @@ class ServerUiState(
                 echConfigList = initialConfig.echConfigList ?: "",
                 verifyPeerCertByName = initialConfig.verifyPeerCertByName ?: "",
                 pinnedCA256 = initialConfig.pinnedCA256 ?: ""
+                tofuPath = initialConfig.tofuPath ?: ""
             )
 
         fun from(
