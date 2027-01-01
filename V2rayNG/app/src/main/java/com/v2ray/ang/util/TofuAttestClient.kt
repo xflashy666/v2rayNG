@@ -17,7 +17,9 @@ import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.v2ray.ang.handler.SettingsManager
 import org.json.JSONObject
+import java.io.DataInputStream
 import java.io.File
 import java.net.Inet4Address
 import java.net.InetSocketAddress
@@ -61,8 +63,8 @@ class TofuHeartbeatReceiver : BroadcastReceiver() {
 
 object TofuAttestClient {
     private const val ALIAS = "vpn_tofu_ec_p256"
-    private const val DEFAULT_SNI = "https://microsoft.com"
-    private const val HEARTBEAT_INTERVAL_MS = 120_000L
+    private const val DEFAULT_SNI = "microsoft.com"
+    private const val HEARTBEAT_INTERVAL_MS = 60_000L
     private const val ALARM_REQ_CODE = 77421
 
     @Volatile
@@ -163,7 +165,7 @@ object TofuAttestClient {
             list.sorted().joinToString(",")
         }.getOrDefault("")
     }
-
+    
     private fun ensureKeyPair() {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         if (ks.containsAlias(ALIAS)) return
@@ -175,7 +177,58 @@ object TofuAttestClient {
         kpg.initialize(spec)
         kpg.generateKeyPair()
     }
-    
+
+    private fun connectSocks5Tunnel(targetHost: String, targetPort: Int): Socket {
+        val socksPort = runCatching { SettingsManager.getSocksPort() }.getOrDefault(10808)
+        val raw = Socket()
+        try {
+            raw.soTimeout = 7000
+            raw.connect(InetSocketAddress("127.0.0.1", socksPort), 5000)
+            val out = raw.outputStream
+            val inp = DataInputStream(raw.inputStream)
+
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
+            val greet = ByteArray(2)
+            inp.readFully(greet)
+            if (greet[0] != 0x05.toByte() || greet[1] != 0x00.toByte()) {
+                throw IllegalStateException("SOCKS5 auth failed")
+            }
+
+            val hostBytes = targetHost.toByteArray(Charsets.US_ASCII)
+            val req = ByteArray(7 + hostBytes.size)
+            req[0] = 0x05
+            req[1] = 0x01
+            req[2] = 0x00
+            req[3] = 0x03
+            req[4] = hostBytes.size.toByte()
+            System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
+            req[5 + hostBytes.size] = ((targetPort shr 8) and 0xFF).toByte()
+            req[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+            out.write(req)
+            out.flush()
+
+            val repHead = ByteArray(4)
+            inp.readFully(repHead)
+            if (repHead[1] != 0x00.toByte()) {
+                throw IllegalStateException("SOCKS5 connect error ${repHead[1]}")
+            }
+            val skipLen = when (repHead[3].toInt() and 0xFF) {
+                0x01 -> 4 + 2
+                0x04 -> 16 + 2
+                0x03 -> (inp.readByte().toInt() and 0xFF) + 2
+                else -> 0
+            }
+            if (skipLen > 0) {
+                inp.readFully(ByteArray(skipLen))
+            }
+            return raw
+        } catch (t: Throwable) {
+            runCatching { raw.close() }
+            throw t
+        }
+    }
+
     private fun createTofuSocket(host: String, port: Int, bypassVpn: Boolean = true, sniOverride: String = ""): SSLSocket {
         val sniToUse = sniOverride.ifBlank { activeSni }.ifBlank { DEFAULT_SNI }
         val tm = arrayOf<TrustManager>(object : X509TrustManager {
@@ -186,12 +239,14 @@ object TofuAttestClient {
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         })
         val ctx = SSLContext.getInstance("TLS").apply { init(null, tm, SecureRandom()) }
-        val raw = Socket().apply {
-            soTimeout = 7000
-            if (bypassVpn) {
+        val raw = if (!bypassVpn) {
+            connectSocks5Tunnel("127.0.0.1", port)
+        } else {
+            Socket().apply {
+                soTimeout = 7000
                 bindToPhysicalNetwork(this)
+                connect(InetSocketAddress(host, port), 7000)
             }
-            connect(InetSocketAddress(host, port), 7000)
         }
         val ssl = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
         val params = ssl.sslParameters
@@ -200,7 +255,7 @@ object TofuAttestClient {
         ssl.startHandshake()
         return ssl
     }
-
+    
     private fun postJsonHttps(host: String, port: Int, fullPath: String, body: JSONObject, bypassVpn: Boolean = true, sniOverride: String = ""): JSONObject {
         val sniToUse = sniOverride.ifBlank { activeSni }.ifBlank { DEFAULT_SNI }
         val payloadBytes = body.toString().toByteArray(Charsets.UTF_8)
@@ -245,6 +300,18 @@ object TofuAttestClient {
             .put("os_detail", "Android ${Build.VERSION.RELEASE}")
 
         return postJsonHttps(serverHost, port, "$path/attest", payload, bypassVpn, sniOverride).optBoolean("ok", false)
+    }
+
+    private fun performTunnelAttestWithRetry(serverHost: String, port: Int, uuid: String, path: String, sniOverride: String): Boolean {
+        val okFirst = runCatching {
+            performSingleAttest(serverHost, port, uuid, path, bypassVpn = false, sniOverride = sniOverride)
+        }.getOrDefault(false)
+        if (okFirst) return true
+
+        runCatching { Thread.sleep(3000L) }
+        return runCatching {
+            performSingleAttest(serverHost, port, uuid, path, bypassVpn = false, sniOverride = sniOverride)
+        }.getOrDefault(false)
     }
 
     @Volatile
@@ -332,7 +399,7 @@ object TofuAttestClient {
                 if (curSig.isNotEmpty() && curSig != lastLocalIpSig) {
                     lastLocalIpSig = curSig
                 }
-                performSingleAttest(h, p, u, path, bypassVpn = false, sniOverride = sni)
+                performTunnelAttestWithRetry(h, p, u, path, sni)
             }
         }
         scheduleNextAlarm(ctx)
@@ -370,7 +437,7 @@ object TofuAttestClient {
             }
         }
         t.start()
-        runCatching { t.join(1500L) }
+        runCatching { t.join(1800L) }
     }
 
     fun stopHeartbeat(ctx: Context? = null) {
@@ -416,13 +483,13 @@ object TofuAttestClient {
                     lastLocalIpSig = curSig
                     Thread.sleep(1200)
                 }
-                if (ipChanged || ticks >= 60) {
+                if (ipChanged || ticks >= 30) {
                     if (!hasActiveTun() && seenTun) {
                         stopHeartbeat(ctx)
                         return@runCatching
                     }
                     ticks = 0
-                    performSingleAttest(serverHost, port, uuid, path, bypassVpn = !hasActiveTun(), sniOverride = sni)
+                    performTunnelAttestWithRetry(serverHost, port, uuid, path, sni)
                 }
             }
         }, 2, 2, TimeUnit.SECONDS)
