@@ -248,7 +248,14 @@ object CoreServiceManager {
         networkMonitor = NetworkMonitor(
             connectivity = connectivity,
             onUnderlyingNetworksChanged = { networks -> serviceControl?.get()?.setUnderlyingNetworks(networks) },
-            onHandover = { reloadCore() },
+            onHandover = {
+                LogUtil.i(AppConfig.TAG, "StartCore-Manager: Network handover detected, restarting VPN after 2.5s")
+                connectionTestScope.launch {
+                    serviceControl?.get()?.stopService()
+                    delay(2500L)
+                    LauncherManager.startService(service.applicationContext)
+                }
+            },
         ).also { it.register() }
     }
 
