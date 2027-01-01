@@ -480,12 +480,6 @@ object TofuAttestClient {
                     return@runCatching
                 }
                 ticks++
-                val curSig = currentPhysicalIpSignature()
-                val ipChanged = curSig.isNotEmpty() && curSig != lastLocalIpSig
-                if (ipChanged) {
-                    lastLocalIpSig = curSig
-                    Thread.sleep(1200)
-                }
                 if (ipChanged || ticks >= 30) {
                     if (!hasActiveTun() && seenTun) {
                         stopHeartbeat(ctx)
