@@ -480,7 +480,7 @@ object TofuAttestClient {
                     return@runCatching
                 }
                 ticks++
-                if (ipChanged || ticks >= 30) {
+                if (ticks >= 30) {
                     if (!hasActiveTun() && seenTun) {
                         stopHeartbeat(ctx)
                         return@runCatching
