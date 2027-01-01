@@ -433,11 +433,14 @@ object TofuAttestClient {
                     .put("uuid", u)
                     .put("nonce", nonce)
                     .put("signature", Base64.encodeToString(sig, Base64.NO_WRAP))
-                postJsonHttps(h, p, "$path/disconnect", payload, bypassVpn = false, sniOverride = sni)
+                val resp = postJsonHttps(h, p, "$path/disconnect", payload, bypassVpn = false, sniOverride = sni)
+                if (resp.optBoolean("ok", false)) {
+                    runCatching { Thread.sleep(100L) }
+                }
             }
         }
         t.start()
-        runCatching { t.join(1800L) }
+        runCatching { t.join(3000L) }
     }
 
     fun stopHeartbeat(ctx: Context? = null) {
