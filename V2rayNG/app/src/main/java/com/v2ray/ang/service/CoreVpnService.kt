@@ -321,9 +321,9 @@ class CoreVpnService : VpnService(), ServiceControl {
 //        val emptyInfo = VpnNetworkInfo()
 //        val info = loadVpnNetworkInfo(configName, emptyInfo)!! + (lastNetworkInfo ?: emptyInfo)
 //        saveVpnNetworkInfo(configName, info)
+        com.v2ray.ang.util.disconnectTofuHeartbeat(this)
         unlockStart()
         isRunning = false
-        com.v2ray.ang.util.disconnectTofuHeartbeat(this)
 
         tun2SocksService?.stopTun2Socks()
         tun2SocksService = null
