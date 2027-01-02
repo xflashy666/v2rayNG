@@ -250,7 +250,7 @@ object CoreServiceManager {
             onUnderlyingNetworksChanged = { networks -> serviceControl?.get()?.setUnderlyingNetworks(networks) },
             onHandover = {
                 LogUtil.i(AppConfig.TAG, "StartCore-Manager: Network handover detected, restarting VPN after 2.5s")
-                connectionTestScope.launch {
+                CoroutineScope(Dispatchers.IO).launch {
                     serviceControl?.get()?.stopService()
                     delay(2500L)
                     LauncherManager.startService(service.applicationContext)
