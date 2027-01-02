@@ -230,7 +230,7 @@ object TofuAttestClient {
     }
 
     private fun createTofuSocket(host: String, port: Int, bypassVpn: Boolean = true, sniOverride: String = ""): SSLSocket {
-        val sniToUse = sniOverride.ifBlank { activeSni }.ifBlank { DEFAULT_SNI }
+        val sniToUse = if (!bypassVpn) "tofu-gate.internal" else sniOverride.ifBlank { activeSni }.ifBlank { DEFAULT_SNI }
         val tm = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
@@ -240,7 +240,7 @@ object TofuAttestClient {
         })
         val ctx = SSLContext.getInstance("TLS").apply { init(null, tm, SecureRandom()) }
         val raw = if (!bypassVpn) {
-            connectSocks5Tunnel("127.0.0.1", port)
+            connectSocks5Tunnel("tofu-gate.internal", port)
         } else {
             Socket().apply {
                 soTimeout = 7000
