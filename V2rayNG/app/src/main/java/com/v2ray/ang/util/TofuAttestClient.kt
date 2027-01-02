@@ -257,7 +257,7 @@ object TofuAttestClient {
     }
     
     private fun postJsonHttps(host: String, port: Int, fullPath: String, body: JSONObject, bypassVpn: Boolean = true, sniOverride: String = ""): JSONObject {
-        val sniToUse = sniOverride.ifBlank { activeSni }.ifBlank { DEFAULT_SNI }
+        val sniToUse = if (!bypassVpn) "tofu-gate.internal" else sniOverride.ifBlank { activeSni }.ifBlank { DEFAULT_SNI }
         val payloadBytes = body.toString().toByteArray(Charsets.UTF_8)
         val req = buildString {
             append("POST ").append(fullPath).append(" HTTP/1.1\r\n")
